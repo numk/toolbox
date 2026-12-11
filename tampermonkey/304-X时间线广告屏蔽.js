@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         时间线广告屏蔽 (cellInnerDiv)
 // @namespace    https://tampermonkey.net/
-// @version      1.0.0
-// @description  根据「广告」标签 + 相邻“更多”按钮结构 + 无发布时间/曝光像素 综合判断并隐藏广告卡片，支持滚动动态加载
+// @version      1.0.1
+// @description  根据广告来源文案或「广告」标签 + 相邻“更多”按钮结构 + 无发布时间/曝光像素 判断并隐藏广告卡片，支持滚动动态加载
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @run-at       document-start
@@ -48,6 +48,16 @@
 
   /* ================= 2. 判断单个节点是否是广告 ================= */
   function isAdCell(cell) {
+    // 新规则：同一个 article 内的 a/div 同时包含“来自”和“的广告”，直接判定为广告
+    const sourceAd = document.evaluate(
+      './/article[.//a/div[contains(., "来自") and contains(., "的广告")]]',
+      cell,
+      null,
+      XPathResult.FIRST_ORDERED_NODE_TYPE,
+      null
+    ).singleNodeValue;
+    if (sourceAd) return true;
+
     const article = cell.querySelector('article[data-testid="tweet"]');
     if (!article) return false;
 
@@ -126,7 +136,7 @@
   });
 
   function start() {
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     document.querySelectorAll(CELL).forEach(c => dirty.add(c));
     flush();
   }
