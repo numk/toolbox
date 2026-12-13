@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         时间线广告屏蔽 (cellInnerDiv)
 // @namespace    https://tampermonkey.net/
-// @version      1.0.1
-// @description  根据广告来源文案或「广告」标签 + 相邻“更多”按钮结构 + 无发布时间/曝光像素 判断并隐藏广告卡片，支持滚动动态加载
+// @version      1.1.0
+// @description  识别 X 时间线的广告来源链接和页眉广告标签，兼容新旧布局、动态加载与节点复用
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @run-at       document-start
@@ -14,133 +14,131 @@
 (function () {
   'use strict';
 
-  /* ================= 配置 ================= */
-  const DEBUG = false;      // true：不隐藏，只用红框标出广告，方便核对有没有误判
-  const FAST_CSS = true;    // true：额外用纯 CSS :has() 预先隐藏，节点一插入就生效、无闪烁
-  // 广告标签文字（精确匹配，切换界面语言时也能用）
-  const AD_LABELS = ['广告', '廣告', '推广', 'Ad', 'Promoted', 'プロモーション', '광고', 'Реклама', 'Anzeige', 'Publicidad', 'Sponsorisé'];
-
-  const CELL = 'div[data-testid="cellInnerDiv"]';
+  const DEBUG = false;   // 开启后用红框和控制台日志核对命中情况，保留卡片高度
+  const FAST_CSS = true; // 保留旧版时间线的曝光像素预隐藏规则
+  const LEGACY = 'div[data-testid="cellInnerDiv"]';
+  const MODERN = 'li[data-index] > div[role="article"]';
+  const CELL = LEGACY + ', ' + MODERN;
   const MARK = 'data-tm-ad';
+  const WATCH = CELL + ', [' + MARK + ']';
   const PIXEL = '[data-testid="placementTracking"], [data-testid$="impression-pixel"]';
-  const labelSet = new Set(AD_LABELS);
+  const labels = new Set([
+    '广告', '廣告', '推广', '推廣', 'Ad', 'Promoted', 'プロモーション',
+    '광고', 'Реклама', 'Anzeige', 'Publicidad', 'Sponsorisé'
+  ]);
 
-  /* ================= 1. 注入样式 ================= */
-  const hideRule = DEBUG
-    ? 'outline:3px solid red !important; opacity:.45 !important;'
-    : 'display:none !important;';
-  let css = CELL + '[' + MARK + '] { ' + hideRule + ' }\n';
-  if (FAST_CSS) {
-    // 三个条件同时满足才命中：是推文 + 有曝光像素 + 没有发布时间
-    css += CELL + ':has(article[data-testid="tweet"]):has([data-testid$="impression-pixel"]):not(:has(time)) { ' + hideRule + ' }\n';
-  }
-  const style = document.createElement('style');
-  style.textContent = css;
-  // document-start 阶段 head 可能尚未建立
-  const styleHost = document.head || document.documentElement;
-  if (styleHost) {
-    styleHost.appendChild(style);
-  } else {
-    document.addEventListener('DOMContentLoaded', () => {
-      (document.head || document.documentElement).appendChild(style);
-    }, { once: true });
-  }
-
-  /* ================= 2. 判断单个节点是否是广告 ================= */
-  function isAdCell(cell) {
-    // 新规则：同一个 article 内的 a/div 同时包含“来自”和“的广告”，直接判定为广告
-    const sourceAd = document.evaluate(
-      './/article[.//a/div[contains(., "来自") and contains(., "的广告")]]',
-      cell,
-      null,
-      XPathResult.FIRST_ORDERED_NODE_TYPE,
-      null
-    ).singleNodeValue;
-    if (sourceAd) return true;
-
-    const article = cell.querySelector('article[data-testid="tweet"]');
-    if (!article) return false;
-
-    // 快速过滤：整段文字里都没有标签词，直接跳过
-    const text = article.textContent;
-    if (!AD_LABELS.some(l => text.includes(l))) return false;
-
-    // 条件 A（必须）：广告标签位于页眉，旁边有“更多”按钮
-    let labelOk = false;
-    for (const span of article.querySelectorAll('span')) {
-      if (span.childElementCount) continue;                    // 只看叶子 span
-      if (!labelSet.has(span.textContent.trim())) continue;     // 精确匹配
-      // 排除正文、用户名、卡片里恰好出现的“广告”二字
-      if (span.closest('[data-testid="tweetText"], [data-testid="User-Name"], [data-testid^="card."]')) continue;
-
-      const labelBox = span.closest('div[dir]') || span.parentElement;
-      const row = labelBox && labelBox.parentElement;
-      if (!row) continue;
-      const caretBeside = [...row.children].some(sib =>
-        sib !== labelBox &&
-        (sib.matches('[data-testid="caret"]') || sib.querySelector('[data-testid="caret"]'))
-      );
-      if (caretBeside) { labelOk = true; break; }
+  function installStyle() {
+    const debug = 'outline:3px solid red !important; outline-offset:-3px !important;';
+    const hide = 'display:none !important;';
+    // 保留 li 和它的定位。给虚拟列表留 1px 可测量的高度，避免整张广告占位。
+    const collapse = [
+      'box-sizing:border-box', 'height:1px', 'min-height:0', 'max-height:1px',
+      'padding:0', 'margin:0', 'border:0', 'overflow:hidden',
+      'visibility:hidden', 'pointer-events:none'
+    ].map(rule => rule + ' !important;').join(' ');
+    const style = document.createElement('style');
+    const marked = '[' + MARK + ']';
+    const rules = [
+      LEGACY + marked + ' { ' + (DEBUG ? debug : hide) + ' }',
+      MODERN + marked + ' { ' + (DEBUG ? debug : collapse) + ' }'
+    ];
+    if (!DEBUG) rules.push(MODERN + marked + ' > * { ' + hide + ' }');
+    if (FAST_CSS) {
+      rules.push(LEGACY + ':has(article[data-testid="tweet"]):has([data-testid$="impression-pixel"]):not(:has(time)) { ' + (DEBUG ? debug : hide) + ' }');
     }
-    if (!labelOk) return false;
-
-    // 条件 B（至少一个）：没有发布时间 <time>，或带有广告曝光统计节点
-    const noTime = !article.querySelector('time');
-    const hasPixel = !!cell.querySelector(PIXEL);
-    return noTime || hasPixel;
+    style.textContent = rules.join('\n');
+    (document.head || document.documentElement).appendChild(style);
   }
 
-  /* ================= 3. 处理与动态加载监听 ================= */
-  let hiddenCount = 0;
+  function isLegacyLabel(cell, article) {
+    if (!cell.matches(LEGACY) || !article.matches('[data-testid="tweet"]')) return false;
+    if (article.querySelector('time') && !cell.querySelector(PIXEL)) return false;
+    for (const span of article.querySelectorAll('span')) {
+      if (span.childElementCount || !labels.has(span.textContent.trim())) continue;
+      if (span.closest('article') !== article) continue;
+      if (span.closest('[data-testid="tweetText"], [data-testid="User-Name"], [data-testid^="card."]')) continue;
+      const box = span.closest('div[dir]') || span.parentElement;
+      const row = box?.parentElement;
+      if (row && [...row.children].some(sibling =>
+        sibling !== box && (sibling.matches('[data-testid="caret"]') || sibling.querySelector('[data-testid="caret"]'))
+      )) return true;
+    }
+    return false;
+  }
+
+  function adReason(cell) {
+    if (!cell.matches(CELL)) return '';
+    const article = cell.querySelector('article');
+    if (!article) return '';
+
+    // 只看来源链接中的整行提示，避免因正文里提到“广告”就隐藏帖子。
+    for (const div of article.querySelectorAll('a > div')) {
+      if (div.closest('article') !== article || div.closest('[data-testid="tweetText"]')) continue;
+      const text = div.textContent.replace(/[\s\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g, '');
+      if (/^(来自.+的广告|來自.+的廣告)$/.test(text)) return 'source';
+    }
+
+    // 普通帖子也可能在 aria-labelledby 中引用 -promoted，必须找到实际的链接。
+    for (const link of article.querySelectorAll('a[id$="-promoted"]')) {
+      if (link.closest('article') !== article || link.closest('[data-testid="tweetText"]')) continue;
+      if (labels.has(link.textContent.trim()) ||
+          link.nextElementSibling?.matches('button[aria-haspopup="menu"]')) return 'promoted';
+    }
+    return isLegacyLabel(cell, article) ? 'legacy' : '';
+  }
 
   function check(cell) {
-    const ad = isAdCell(cell);
-    if (ad) {
-      if (!cell.hasAttribute(MARK)) {
-        cell.setAttribute(MARK, '1');
-        hiddenCount++;
-        if (DEBUG) console.log('[广告屏蔽] 命中 #' + hiddenCount, cell);
-      }
-    } else if (cell.hasAttribute(MARK)) {
-      // 虚拟列表可能复用节点，内容变成正常推文时要还原
-      cell.removeAttribute(MARK);
+    const reason = adReason(cell);
+    if (!reason) {
+      // 同一个节点可能被复用为正常推文。
+      if (cell.hasAttribute(MARK)) cell.removeAttribute(MARK);
+    } else if (cell.getAttribute(MARK) !== reason) {
+      cell.setAttribute(MARK, reason);
+      if (DEBUG) console.log('[X 广告屏蔽]', reason, cell);
     }
   }
 
   const dirty = new Set();
   let scheduled = false;
-
   function flush() {
     scheduled = false;
     for (const cell of dirty) if (cell.isConnected) check(cell);
     dirty.clear();
   }
 
-  function markDirty(node) {
-    if (!(node instanceof Element)) node = node && node.parentElement;
-    if (!node) return;
-    const own = node.closest(CELL);
-    if (own) dirty.add(own);
-    else node.querySelectorAll(CELL).forEach(c => dirty.add(c));
+  function collect(root) {
+    if (root.nodeType === 1 && root.matches(WATCH)) dirty.add(root);
+    root.querySelectorAll(WATCH).forEach(cell => dirty.add(cell));
+  }
+
+  const observer = new MutationObserver(records => {
+    for (const record of records) {
+      const node = record.target;
+      const target = node.nodeType === 1 ? node : node.parentElement;
+      const cell = target?.closest(WATCH);
+      if (cell) dirty.add(cell);
+      // data-index 可能在子树挂载后才设置，选择器依赖它的直接子节点。
+      if (record.attributeName === 'data-index') collect(node);
+      for (const added of record.addedNodes) {
+        if (added.nodeType === 1) collect(added);
+      }
+    }
     if (!scheduled && dirty.size) {
       scheduled = true;
       requestAnimationFrame(flush);
     }
-  }
-
-  const observer = new MutationObserver(records => {
-    for (const r of records) {
-      markDirty(r.target);
-      for (const n of r.addedNodes) if (n.nodeType === 1) markDirty(n);
-    }
   });
 
   function start() {
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-    document.querySelectorAll(CELL).forEach(c => dirty.add(c));
+    installStyle();
+    observer.observe(document, {
+      subtree: true, childList: true, characterData: true, attributes: true,
+      attributeFilter: ['data-index', 'role', 'id', 'aria-haspopup', 'data-testid', 'dir']
+    });
+    collect(document);
     flush();
   }
 
-  if (document.body) start();
+  if (document.documentElement) start();
   else document.addEventListener('DOMContentLoaded', start, { once: true });
 })();
