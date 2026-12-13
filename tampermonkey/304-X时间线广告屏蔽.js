@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         时间线广告屏蔽 (cellInnerDiv)
 // @namespace    https://tampermonkey.net/
-// @version      1.1.0
-// @description  识别 X 时间线的广告来源链接和页眉广告标签，兼容新旧布局、动态加载与节点复用
+// @version      1.1.1
+// @description  识别 X 时间线和帖子详情页的广告来源链接和页眉广告标签，兼容新旧布局、动态加载与节点复用
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @run-at       document-start
@@ -17,7 +17,8 @@
   const DEBUG = false;   // 开启后用红框和控制台日志核对命中情况，保留卡片高度
   const FAST_CSS = true; // 保留旧版时间线的曝光像素预隐藏规则
   const LEGACY = 'div[data-testid="cellInnerDiv"]';
-  const MODERN = 'li[data-index] > div[role="article"]';
+  // 首页的卡片紧挨 li，详情页的卡片外还有多层容器。只折叠帖子自身。
+  const MODERN = 'li[data-index] div[role="article"]';
   const CELL = LEGACY + ', ' + MODERN;
   const MARK = 'data-tm-ad';
   const WATCH = CELL + ', [' + MARK + ']';
@@ -69,18 +70,22 @@
   function adReason(cell) {
     if (!cell.matches(CELL)) return '';
     const article = cell.querySelector('article');
-    if (!article) return '';
+    if (!article || article.closest(CELL) !== cell) return '';
+
+    // 引用帖或嵌套卡片的标识不能用于隐藏外层帖子。
+    const ownLink = el => el.closest('article') === article &&
+      el.closest(CELL) === cell && !el.closest('[data-testid="tweetText"]');
 
     // 只看来源链接中的整行提示，避免因正文里提到“广告”就隐藏帖子。
     for (const div of article.querySelectorAll('a > div')) {
-      if (div.closest('article') !== article || div.closest('[data-testid="tweetText"]')) continue;
+      if (!ownLink(div)) continue;
       const text = div.textContent.replace(/[\s\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g, '');
       if (/^(来自.+的广告|來自.+的廣告)$/.test(text)) return 'source';
     }
 
     // 普通帖子也可能在 aria-labelledby 中引用 -promoted，必须找到实际的链接。
     for (const link of article.querySelectorAll('a[id$="-promoted"]')) {
-      if (link.closest('article') !== article || link.closest('[data-testid="tweetText"]')) continue;
+      if (!ownLink(link)) continue;
       if (labels.has(link.textContent.trim()) ||
           link.nextElementSibling?.matches('button[aria-haspopup="menu"]')) return 'promoted';
     }
@@ -117,7 +122,7 @@
       const target = node.nodeType === 1 ? node : node.parentElement;
       const cell = target?.closest(WATCH);
       if (cell) dirty.add(cell);
-      // data-index 可能在子树挂载后才设置，选择器依赖它的直接子节点。
+      // data-index 可能在子树挂载后才设置或移除，需要重新检查该行内的卡片。
       if (record.attributeName === 'data-index') collect(node);
       for (const added of record.addedNodes) {
         if (added.nodeType === 1) collect(added);
